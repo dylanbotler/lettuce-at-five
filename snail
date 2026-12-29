@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""A timer. A snail crosses your terminal and reaches its lettuce on time."""
+import functools
+import math, os, random, re, select, shutil, signal, sys, time
+from datetime import datetime, timedelta
+
+HELP = """usage: snail WHEN [WHAT FOR]
+
+  snail 17:00          reach the lettuce at 17:00
+  snail 5:30pm         the same, for people who say pm
+  snail 25m tea        in 25 minutes, for tea
+  snail 1h30m && make  then do something else
+
+  --seed N     the same garden every time
+  --quiet      no bell on arrival
+  --help       this
+
+Press q to give up. Press anything else and see how it likes that."""
+
+GROUND = 5          # pixels of earth under the path
+LENGTH = 15.0       # tail to nose
+SHELL = 4.3
+
+
+# ---- when ----------------------------------------------------------------
+
+def parse_when(text, now):
+    t = text.lower().strip()
+    m = re.fullmatch(r"(\d{1,2})(?::(\d\d))?\s*(am|pm)", t) or \
+        re.fullmatch(r"(\d{1,2}):(\d\d)()", t)
+    if m:
+        h, mi, half = int(m[1]), int(m[2] or 0), m[3]
+        if half:
+            if not 1 <= h <= 12:
+                return None
+            h = h % 12 + (12 if half == "pm" else 0)
+        if h > 23 or mi > 59:
+            return None
+        there = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+        return there if there > now else there + timedelta(days=1)
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", t)
+    if m and t:
+        secs = int(m[1] or 0) * 3600 + int(m[2] or 0) * 60 + int(m[3] or 0)
+        if 0 < secs <= 7 * 86400:
+            return now + timedelta(seconds=secs)
+    return None
+
+
+def say_left(secs):
+    secs = max(0, math.ceil(secs))
+    h, m, s = secs // 3600, secs // 60 % 60, secs % 60
+    if h:
+        return f"{h}h {m:02d}m to go"
+    if m:
+        return f"{m}m {s:02d}s to go"
+    return f"{s}s to go"
+
+
+# ---- colour --------------------------------------------------------------
+
+def mix(a, b, t):
+    return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t)
+
+
+SKY = [  # hour, top, bottom
+    (0, (10, 13, 38), (28, 34, 74)), (5, (14, 18, 48), (44, 46, 92)),
+    (6.5, (70, 84, 140), (244, 170, 130)), (8, (92, 160, 214), (206, 228, 232)),
+    (12, (78, 158, 222), (190, 226, 240)), (16.5, (96, 158, 210), (236, 222, 196)),
+    (18.5, (74, 70, 132), (246, 146, 98)), (20, (22, 26, 66), (74, 62, 112)),
+    (24, (10, 13, 38), (28, 34, 74))]
+
+
+def sky_at(hour):
+    for (h0, a0, b0), (h1, a1, b1) in zip(SKY, SKY[1:]):
+        if h0 <= hour <= h1:
+            t = (hour - h0) / (h1 - h0)
+            return mix(a0, a1, t), mix(b0, b1, t)
+
+
+def daylight(hour):
+    up = min(1, max(0, (hour - 5) / 2.5))
+    down = min(1, max(0, (20.5 - hour) / 2.5))
+    return min(up, down)
+
+
+# ---- things in the way ---------------------------------------------------
+# Each has a width, a height, an outline to climb (left to right) and a
+# colour for any point inside it. y goes up from the ground.
+
+def pebble():
+    w, h = 14, 6
+    line = [(7 - 7 * math.cos(a * math.pi / 14), h * math.sin(a * math.pi / 14)) for a in range(15)]
+    def col(x, y):
+        d = ((x - 7) / 7) ** 2 + (y / h) ** 2
+        if d > 1:
+            return None
+        return mix((112, 116, 128), (176, 178, 184), min(1, max(0, (y / h) * .8 + (7 - x) / 24)))
+    return w, h, line, col
+
+
+def pot():
+    w, h = 14, 14
+    line = [(0, 0), (0, 4), (1.2, 4), (3, 14), (11, 14), (12.8, 4), (14, 4), (14, 0)]
+    def col(x, y):
+        if y < 4:
+            c = (204, 104, 66)
+        elif y < 14 and 1.2 + (y - 4) * .18 <= x <= 12.8 - (y - 4) * .18:
+            c = (188, 90, 56) if y > 5 else (140, 62, 42)
+        else:
+            return None
+        return mix(c, (90, 36, 34), max(0, (x - 6) / 14))
+    return w, h, line, col
+
+
+def mushroom():
+    w, h = 20, 21
+    dome = [(10 - 10 * math.cos(a * math.pi / 16), 13 + 8 * math.sin(a * math.pi / 16)) for a in range(17)]
+    line = [(7.5, 0), (7.5, 13)] + dome + [(12.5, 13), (12.5, 0)]
+    spots = [(5, 16, 1.5), (10.5, 18.6, 1.7), (15.4, 15.6, 1.4)]
+    def col(x, y):
+        if y < 13:
+            if 7.5 <= x <= 12.5:
+                return mix((240, 228, 204), (176, 156, 146), (x - 7.5) / 5)
+            return None
+        if ((x - 10) / 10) ** 2 + ((y - 13) / 8) ** 2 > 1:
+            return None
+        if any((x - a) ** 2 + (y - b) ** 2 < r * r for a, b, r in spots):
+            return (250, 236, 220)
+        if y < 14:
+            return (150, 38, 48)
+        return mix((222, 62, 58), (150, 32, 54), max(0, (x - 8) / 14))
+    return w, h, line, col
+
+
+def label():
+    w, h = 5, 15
+    line = [(0, 0), (0, 13.5), (1.5, 15), (3.5, 15), (5, 13.5), (5, 0)]
+    def col(x, y):
+        if y > 13.5 and abs(x - 2.5) > 2.5 - (y - 13.5):
+            return None
+        if 1.2 < x < 3.8 and (11 < y < 12 or 8.8 < y < 9.8 or (6.6 < y < 7.6 and x < 3)):
+            return (120, 116, 120)
+        return mix((246, 240, 222), (206, 196, 184), x / 5)
+    return w, h, line, col
+
+
+def gnome():
+    w, h = 13, 23
+    line = [(.8, 0), (.8, 8), (1.6, 12), (0, 12.5), (6.5, 23), (13, 12.5), (11.4, 12), (12.2, 8), (12.2, 0)]
+    def col(x, y):
+        d = abs(x - 6.5)
+        if y >= 12.5:
+            if d > 6.5 * (1 - (y - 12.5) / 10.5):
+                return None
+            return mix((226, 58, 52), (150, 30, 50), max(0, (x - 5) / 9))
+        if d > (5.7 if y < 8 else 5.7 - (y - 8) * .2):
+            return None
+        if (x - 6.5) ** 2 + (y - 9.8) ** 2 < 1.7:
+            return (238, 138, 122)
+        if y > 9 and 2 < d < 3.2 and 10.6 < y < 11.8:
+            return (34, 28, 44)
+        if y < 9.6 and d < (y - 2.6) * .85:
+            return (246, 244, 238)
+        if y > 8.4:
+            return (246, 196, 164)
+        if y < 2:
+            return (70, 46, 44) if d > .6 else None
+        if 3.4 < y < 4.6:
+            return (56, 40, 44)
+        return mix((66, 116, 186), (40, 66, 130), max(0, (x - 6) / 8))
+    return w, h, line, col
+
+
+THINGS = [gnome, mushroom, pot, label, pebble]
+
+
+# ---- the garden ----------------------------------------------------------
+
+class Garden:
+    def __init__(self, w, h, seed, hour=None, moon=None):
+        self.w, self.h, self.seed = w, h, seed
+        rng = random.Random(seed)
+        room_up = h - GROUND - 11
+        left, right = 20, w - 21
+        pool, bag = [], []
+        while len(pool) < 40:
+            if not bag:
+                bag = THINGS[:]
+                rng.shuffle(bag)
+            pool.append(bag.pop())
+        chosen, used = [], 0
+        misses = 0
+        for make in pool:
+            thing = make()
+            if thing[1] > room_up:
+                continue
+            if used + thing[0] + (9 if chosen else 0) > right - left:
+                misses += 1
+                if misses > 4:
+                    break
+                continue
+            used += thing[0] + (9 if chosen else 0)
+            chosen.append(thing)
+        spare = max(0, right - left - used)
+        cuts = sorted(rng.uniform(0, spare) for _ in chosen)
+        self.things, x, last = [], left, 0
+        for thing, cut in zip(chosen, cuts):
+            x += cut - last
+            last = cut
+            self.things.append((x, thing))
+            x += thing[0] + 9
+        line = [(-40.0, 0.0)]
+        for x, (tw, th, outline, _) in self.things:
+            line += [(x + a, b) for a, b in outline]
+        self.nibble = w - 16.0
+        line.append((w + 60.0, 0.0))
+        self._walk(line)
+        self.start = 40 + 16.5
+        self.end = self.total - (w + 60 - self.nibble)
+        self.stars = [(rng.randrange(w), rng.randrange(max(1, h - GROUND - 6)), rng.uniform(.3, 1))
+                      for _ in range(w * h // 90)]
+        self.blades = [rng.random() for _ in range(w + 1)]
+        self.grit = [[rng.random() for _ in range(w)] for _ in range(GROUND + 1)]
+        self.leaf = [rng.uniform(-.7, .7) for _ in range(24)]
+        self.light(hour, moon)
+
+    def _walk(self, line):
+        """Sample the outline every half pixel, then round off its corners."""
+        pts, carry = [], 0.0
+        for (x0, y0), (x1, y1) in zip(line, line[1:]):
+            d = math.hypot(x1 - x0, y1 - y0)
+            if d == 0:
+                continue
+            t = carry
+            while t < d:
+                pts.append((x0 + (x1 - x0) * t / d, y0 + (y1 - y0) * t / d))
+                t += .5
+            carry = t - d
+        self.raw = pts
+        n, k = len(pts), 4
+        self.soft = []
+        for i in range(n):
+            part = pts[max(0, i - k):i + k + 1]
+            self.soft.append((sum(p[0] for p in part) / len(part), sum(p[1] for p in part) / len(part)))
+        self.total = (n - 1) / 2
+
+    def at(self, s):
+        i = min(max(s * 2, 0), len(self.soft) - 1.001)
+        j = int(i)
+        a, b, t = self.soft[j], self.soft[j + 1], i - j
+        return a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+
+    def up(self, s, reach):
+        """Which way is up, for something standing at s."""
+        a, b = self.at(s - reach), self.at(s + reach)
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        d = math.hypot(dx, dy) or 1
+        return -dy / d, dx / d
+
+    # -- the still parts
+
+    def light(self, hour=None, moon=None):
+        now = datetime.now()
+        self.hour = hour if hour is not None else now.hour + now.minute / 60
+        # days since a known new moon, 2000-01-06 18:14 UTC
+        self.moon = moon if moon is not None else ((time.time() - 947182440) / 86400 / 29.530588853) % 1
+        self.day = daylight(self.hour)
+        w, h = self.w, self.h
+        top, low = sky_at(self.hour)
+        sky_h = h - GROUND
+        img = []
+        for py in range(h):
+            c = mix(top, low, min(1, py / sky_h) ** 1.4)
+            img.append([c] * w)
+        dark = 1 - self.day
+        if dark > .3:
+            for x, y, b in self.stars:
+                img[y][x] = mix(img[y][x], (255, 250, 230), b * dark * (1 - y / sky_h))
+        self._sun_and_moon(img, dark)
+        for y in range(GROUND + 3):       # y up from the bottom
+            py = h - 1 - y
+            for x in range(w):
+                depth = GROUND - y
+                if depth > 0:
+                    g = self.grit[y][x]
+                    c = (74, 140, 66) if depth == 1 else (58, 108, 58) if depth == 2 and g > .4 else \
+                        mix((92, 64, 50), (66, 46, 44), g)
+                    img[py][x] = self.dim(c)
+                elif self.blades[x] > (.62 if depth == 0 else .93):
+                    img[py][x] = mix(img[py][x], self.dim((86, 154, 74)), .75)
+        for x0, (tw, th, _, col) in self.things:
+            self._paint(img, x0, 0, x0 + tw, th, lambda x, y: col(x - x0, y), self.dim)
+        self.still = img
+        self.wet = {}
+
+    def dim(self, c):
+        """Night falls on everything in the garden, but not all the way."""
+        night = (c[0] * .5 + 6, c[1] * .54 + 10, c[2] * .66 + 26)
+        return mix(night, c, self.day)
+
+    def glow(self, c):
+        """The snail is a little easier to see than the rest."""
+        return mix(c, self.dim(c), .45)
+
+    def _sun_and_moon(self, img, dark):
+        w, h = self.w, self.h
+        if 6 <= self.hour <= 19:
+            t = (self.hour - 6) / 13
+            glow = None
+        else:
+            t = ((self.hour - 19) % 24) / 11
+            glow = self.moon
+        cx = 6 + (w - 12) * t
+        cy = (h - GROUND) * (.35 + .5 * math.sin(math.pi * t)) + 0
+        def col(x, y):
+            dx, dy = x - cx, y - cy
+            if dx * dx + dy * dy > 20:
+                return None
+            if glow is None:
+                return (255, 232, 150)
+            edge = math.sqrt(max(0, 20 - dy * dy)) * math.cos(2 * math.pi * glow)
+            lit = dx > edge if glow < .5 else dx < -edge
+            return (244, 240, 216) if lit else (48, 52, 92)
+        self._paint(img, cx - 5, cy - 5, cx + 5, cy + 5, col, None)
+
+    def _paint(self, img, x0, y0, x1, y1, col, dim, n=3):
+        w, h = self.w, self.h
+        for py in range(max(0, h - GROUND - math.ceil(y1)), min(h, h - GROUND - math.floor(y0))):
+            for px in range(max(0, math.floor(x0)), min(w, math.ceil(x1))):
+                r = g = b = k = 0
+                for i in range(n):
+                    y = h - GROUND - py - (i + .5) / n
+                    for j in range(n):
+                        c = col(px + (j + .5) / n, y)
+                        if c:
+                            r += c[0]; g += c[1]; b += c[2]; k += 1
+                if k:
+                    c = (r / k, g / k, b / k)
+                    img[py][px] = mix(img[py][px], dim(c) if dim else c, k / (n * n))
+
+    # -- the moving parts
+
+    def trail(self, upto):
+        """Shine on everything the tail has passed."""
+        i = max(self.wet.get("i", 0), 0)
+        end = min(int(upto * 2), len(self.raw))
+        for j in range(i, end):
+            x, y = self.raw[j]
+            px, py = math.floor(x), self.h - GROUND - 1 - math.floor(y - .5)
+            if 0 <= px < self.w and 0 <= py < self.h and (px, py) not in self.wet:
+                self.wet[px, py] = 1
+                shine = .5 if (px * 7 + py * 3) % 5 else .85
+                self.still[py][px] = mix(self.still[py][px], self.dim((214, 232, 236)), shine * .7)
+        self.wet["i"] = max(i, end)
+
+    def lettuce(self, x, y, eaten):
+        cx, cy = self.w - 9, 5.6
+        dx, dy = x - cx, y - cy
+        if y < 0:
+            return None
+        a = math.atan2(dy, dx)
+        d = math.hypot(dx, dy * 1.12)
+        edge = 6.6 + .55 * math.sin(a * 9)
+        if d > edge:
+            return None
+        if eaten > 0:
+            row = self.leaf[int(y * 1.7) % 24]
+            if dx < -7.5 + eaten * 13.5 + row * 1.2 and not (abs(dx) < 1.7 and y < 2.4):
+                return None
+        if abs(dx) < .45 + (6 - y) * .1 and y < 7:
+            return (226, 240, 190)
+        ring = math.sin(d * 2.1 + math.sin(a * 5) * 1.1)
+        return mix((96, 176, 70), (170, 222, 104), .5 + .5 * ring)
+
+    def frame(self, s, hide=0.0, wave=0.0, blink=False, eaten=0.0):
+        """A copy of the garden with the snail's nose at s."""
+        self.trail(s - LENGTH + 1)
+        img = [row[:] for row in self.still]
+        self._paint(img, self.w - 17, 0, self.w - 1, 14, lambda x, y: self.lettuce(x, y, eaten), self.dim)
+        tail, nose = s - LENGTH + 5 * hide, s - 5.5 * hide
+        body = []
+        steps = 14
+        for i in range(steps + 1):
+            t = i / steps
+            p = self.at(tail + (nose - tail) * t)
+            n = self.up(tail + (nose - tail) * t, 1.5)
+            r = .5 + 1.25 * min(1, t * 2.4)
+            lift = r - .2 + (1.7 * max(0, (t - .78) / .22) * (1 - hide))
+            body.append((p[0] + n[0] * lift, p[1] + n[1] * lift, r * r))
+        mid = s - LENGTH * .57
+        p, n = self.at(mid), self.up(mid, 4)
+        rise = SHELL + .9 - .7 * hide
+        sx, sy = p[0] + n[0] * rise, p[1] + n[1] * rise
+        lean = math.atan2(n[1], n[0])
+        hx, hy, _ = body[-1]
+        n = self.up(nose, 2.5)
+        f = (n[1], -n[0])
+        eyes = []
+        dot = mix((255, 252, 236), (38, 28, 44), min(1, self.day * 2))
+        if hide < .8:
+            for k, (ahead, tall) in enumerate(((2.6, 3.9), (.5, 4.5))):
+                sway = .45 * math.sin(wave + k * 1.9)
+                q = 1 - hide
+                eyes.append((hx + (f[0] * (ahead + sway) + n[0] * tall) * q,
+                             hy + (f[1] * (ahead + sway) + n[1] * tall) * q))
+
+        def col(x, y):
+            for ex, ey in eyes:
+                if (x - ex) ** 2 + (y - ey) ** 2 < .75:
+                    return (232, 200, 150) if blink else dot
+            dx, dy = x - sx, y - sy
+            d2 = dx * dx + dy * dy
+            if d2 < SHELL * SHELL:
+                d = math.sqrt(d2)
+                turn = (math.atan2(dy, dx) - lean) / (2 * math.pi)
+                band = (d / SHELL * 2.1 + turn) % 1
+                if d > SHELL - .55 or band < .3:
+                    return (122, 58, 58)
+                return mix((246, 176, 92), (214, 112, 82), d / SHELL)
+            for bx, by, r2 in body:
+                if (x - bx) ** 2 + (y - by) ** 2 < r2:
+                    return (232, 200, 150)
+            for ex, ey in eyes:
+                vx, vy = ex - hx, ey - hy
+                t = max(0, min(1, ((x - hx) * vx + (y - hy) * vy) / (vx * vx + vy * vy + 1e-9)))
+                if (x - hx - vx * t) ** 2 + (y - hy - vy * t) ** 2 < .28:
+                    return (232, 200, 150)
+            return None
+
+        xs = [b[0] for b in body] + [e[0] for e in eyes] + [sx - SHELL, sx + SHELL]
+        ys = [b[1] for b in body] + [e[1] for e in eyes] + [sy - SHELL, sy + SHELL]
+        self._paint(img, min(xs) - 2, min(ys) - 2, max(xs) + 2, max(ys) + 2, col, self.glow, 4)
+        return img
+
+
+# ---- the terminal --------------------------------------------------------
+
+DEEP = os.environ.get("COLORTERM", "") in ("truecolor", "24bit")
+
+
+STEPS = (0, 95, 135, 175, 215, 255)
+PALETTE = [(16 + 36 * i + 6 * j + k, (STEPS[i], STEPS[j], STEPS[k]))
+           for i in range(6) for j in range(6) for k in range(6)]
+PALETTE += [(232 + i, (8 + 10 * i,) * 3) for i in range(24)]
+
+
+@functools.lru_cache(maxsize=None)
+def nearest(r, g, b):
+    """The closest of the 240 fixed colours, minding a wrong hue more than a wrong brightness."""
+    def far(entry):
+        dr, dg, db = r - entry[1][0], g - entry[1][1], b - entry[1][2]
+        light = .3 * dr + .59 * dg + .11 * db
+        return 2 * light * light + (dr - light) ** 2 + (dg - light) ** 2 + (db - light) ** 2
+    return min(PALETTE, key=far)[0]
+
+
+@functools.lru_cache(maxsize=20000)
+def code(c):
+    r, g, b = (min(255, max(0, int(v + .5))) for v in c)
+    if DEEP:
+        return f"2;{r};{g};{b}"
+    return f"5;{nearest(r // 4 * 4, g // 4 * 4, b // 4 * 4)}"
+
+
+def cells(img):
+    return [[(code(a), code(b)) for a, b in zip(img[y], img[y + 1])] for y in range(0, len(img), 2)]
+
+
+def draw(new, old):
+    out = []
+    for y, row in enumerate(new):
+        pen, last = None, None
+        for x, cell in enumerate(row):
+            if old and old[y][x] == cell:
+                continue
+            if last != x - 1 or pen is None:
+                out.append(f"\x1b[{y + 1};{x + 1}H")
+            if cell != pen:
+                out.append(f"\x1b[38;{cell[0]};48;{cell[1]}m")
+            out.append("\u2580")
+            pen, last = cell, x
+    out.append("\x1b[0m")
+    return "".join(out)
+
+
+def printed(img):
+    return "\n".join("".join(f"\x1b[38;{a};48;{b}m\u2580" for a, b in row) + "\x1b[0m" for row in cells(img))
+
+
+def size():
+    cols, rows = shutil.get_terminal_size()
+    return min(cols, 200), min(rows - 2, 21) * 2
+
+
+class GaveUp(Exception):
+    pass
+
+
+def crawl(began, there, what, seed, bell):
+    import termios, tty
+    fd = sys.stdin.fileno()
+    before = termios.tcgetattr(fd)
+    put = sys.stdout.write
+    resized = [True]
+    signal.signal(signal.SIGWINCH, lambda *_: resized.__setitem__(0, True))
+    def stop(*_):
+        raise GaveUp
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    trip = there - began
+    clock = datetime.fromtimestamp(there).strftime("%H:%M")
+    goal = f"{what} at {clock}" if what else f"lettuce at {clock}"
+    g = old = None
+    hide, scared, lag = 0.0, 0.0, 0.0
+    img = None
+    done = 0.0
+    lit = last = time.time()
+    seen = status = None
+    try:
+        tty.setcbreak(fd)
+        put("\x1b[?1049h\x1b[?25l\x1b[2J")
+        while True:
+            now = time.time()
+            dt, last = min(1, max(0, now - last)), now
+            if resized[0]:
+                resized[0] = False
+                w, h = size()
+                g = Garden(w, h, seed) if w >= 40 and h >= 28 else None
+                old = seen = status = None
+                put("\x1b[0m\x1b[2J")
+            if now - lit > 300 and g:
+                lit, seen = now, None
+                g.light()
+            left = there - now
+            if left > 0:
+                done = 1 - left / trip
+            # frightened snails stop, then hurry (for a snail)
+            if left < 6:
+                scared = 0
+            if scared > now:
+                hide = min(1, hide + dt * 5)
+            else:
+                hide = max(0, hide - dt * .8)
+            eaten = min(1, max(0, -left / 6))
+            if g:
+                span = g.end - g.start
+                want = g.start + span * min(1, max(0, done if left > 0 else 1))
+                if hide > .3 and left > 6:
+                    if not lag:
+                        lag = want
+                    s = lag
+                elif lag:
+                    lag += (want - lag) * min(1, dt * 1.6)
+                    s = lag
+                    if abs(want - lag) < .05 or left < 1:
+                        lag = 0
+                else:
+                    s = want
+                s += eaten * 11
+                if left < -6:
+                    hide = min(1, (-left - 6) / 1.2)
+                # in steps, so that a slow snail is not redrawn for nothing
+                wave = int(now * 1.3 % (2 * math.pi) / .5) * .5
+                state = (round(s, 1), round(hide, 2), wave, now % 5.3 < .18, round(eaten, 2))
+                if state != seen:
+                    seen = state
+                    img = g.frame(*state)
+                    new = cells(img)
+                    put(draw(new, old))
+                    old = new
+            line = f" {goal}  \u00b7  {say_left(left)}" if left > 0 else f" {goal}  \u00b7  here"
+            if not g:
+                line += "  (too small for the snail, who needs 40 x 16)"
+            line = line[:shutil.get_terminal_size()[0] - 1]
+            if line != status:
+                put(f"\x1b[{(g.h // 2 if g else 0) + 1};1H\x1b[0m\x1b[2K{line}")
+                if bell and left <= 0 and status is not None and not status.endswith("here"):
+                    put("\a")
+                status = line
+            sys.stdout.flush()
+            if left < -8:
+                break
+            if select.select([fd], [], [], .1)[0]:
+                key = os.read(fd, 64)
+                if key in (b"q", b"Q", b"\x04"):
+                    raise GaveUp
+                scared = time.time() + 2.5
+        gave_up = False
+    except (GaveUp, KeyboardInterrupt):
+        gave_up = True
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, before)
+        put("\x1b[0m\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+    if gave_up:
+        print(f"The snail got {int(done * 100)}% of the way to the lettuce.")
+        return 130
+    if img and shutil.get_terminal_size()[0] >= len(img[0]):
+        print(printed(img))
+    print(f"{what[:1].upper() + what[1:] if what else 'Lettuce'}, {clock}.")
+    return 0
+
+
+def main(argv):
+    seed, bell, words = random.randrange(10 ** 6), True, []
+    args = iter(argv)
+    for a in args:
+        if a in ("-h", "--help"):
+            print(HELP)
+            return 0
+        if a == "--quiet":
+            bell = False
+        elif a == "--seed":
+            seed = next(args, "")
+        elif a.startswith("--"):
+            print(f"snail: don't know {a}\n\n{HELP}", file=sys.stderr)
+            return 2
+        else:
+            words.append(a)
+    if not words:
+        print(HELP)
+        return 2
+    now = datetime.now()
+    there = parse_when(words[0], now)
+    if not there:
+        print(f"snail: can't tell when \"{words[0]}\" is. Try 17:00, 5pm, 25m or 1h30m.", file=sys.stderr)
+        return 2
+    what = "".join(c for c in " ".join(words[1:]) if c.isprintable())
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        try:
+            while (left := there.timestamp() - time.time()) > 0:
+                time.sleep(min(left, 30))
+        except KeyboardInterrupt:
+            return 130
+        return 0
+    return crawl(now.timestamp(), there.timestamp(), what, str(seed), bell)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
